@@ -746,6 +746,7 @@ enum BundleStatus {
     case badSignature
     case malformed
     case stale
+    case wrongPolicy
 }
 
 
@@ -762,6 +763,7 @@ struct FfiConverterTypeBundleStatus: FfiConverterRustBuffer {
         case 2: return .badSignature
         case 3: return .malformed
         case 4: return .stale
+        case 5: return .wrongPolicy
         default: throw UniffiInternalError.unexpectedEnumCase
         }
     }
@@ -776,6 +778,8 @@ struct FfiConverterTypeBundleStatus: FfiConverterRustBuffer {
             writeInt(&buf, Int32(3))
         case .stale:
             writeInt(&buf, Int32(4))
+        case .wrongPolicy:
+            writeInt(&buf, Int32(5))
         }
     }
 }
@@ -868,6 +872,8 @@ extension PlanLevel: Equatable, Hashable {}
 enum ShapeRegion {
     case disc(lat: Double, lon: Double, radiusM: Double
     )
+    case cellSet(cellIds: [UInt64]
+    )
 }
 
 
@@ -882,6 +888,8 @@ struct FfiConverterTypeShapeRegion: FfiConverterRustBuffer {
         switch variant {
         case 1: return .disc(lat: try FfiConverterDouble.read(from: &buf), lon: try FfiConverterDouble.read(from: &buf), radiusM: try FfiConverterDouble.read(from: &buf)
         )
+        case 2: return .cellSet(cellIds: try FfiConverterSequenceUInt64.read(from: &buf)
+        )
         default: throw UniffiInternalError.unexpectedEnumCase
         }
     }
@@ -893,6 +901,9 @@ struct FfiConverterTypeShapeRegion: FfiConverterRustBuffer {
             FfiConverterDouble.write(lat, into: &buf)
             FfiConverterDouble.write(lon, into: &buf)
             FfiConverterDouble.write(radiusM, into: &buf)
+        case let .cellSet(cellIds):
+            writeInt(&buf, Int32(2))
+            FfiConverterSequenceUInt64.write(cellIds, into: &buf)
         }
     }
 }
@@ -1024,6 +1035,31 @@ fileprivate struct FfiConverterOptionString: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceUInt64: FfiConverterRustBuffer {
+    typealias SwiftType = [UInt64]
+
+    static func write(_ value: [UInt64], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterUInt64.write(item, into: &buf)
+        }
+    }
+
+    static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [UInt64] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [UInt64]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterUInt64.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypePlanShape: FfiConverterRustBuffer {
     typealias SwiftType = [PlanShape]
 
@@ -1122,6 +1158,17 @@ func verifyBundle(bundleJson: String, trustRoots: [TrustRoot], activeVersion: UI
 })
 }
 
+func verifyBundleForPolicy(bundleJson: String, trustRoots: [TrustRoot], activeVersion: UInt64?, policy: String) -> BundleStatus {
+    return try!  FfiConverterTypeBundleStatus.lift(try! rustCall() {
+    uniffi_opl_ffi_fn_func_verify_bundle_for_policy(
+        FfiConverterString.lower(bundleJson),
+        FfiConverterSequenceTypeTrustRoot.lower(trustRoots),
+        FfiConverterOptionUInt64.lower(activeVersion),
+        FfiConverterString.lower(policy),$0
+    )
+})
+}
+
 private enum InitializationResult {
     case ok
     case contractVersionMismatch
@@ -1140,10 +1187,13 @@ private var initializationResult: InitializationResult = {
     if (uniffi_opl_ffi_checksum_func_merge_plans() != 41554) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_opl_ffi_checksum_func_proof_plan() != 18677) {
+    if (uniffi_opl_ffi_checksum_func_proof_plan() != 24142) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_opl_ffi_checksum_func_verify_bundle() != 39785) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_opl_ffi_checksum_func_verify_bundle_for_policy() != 64867) {
         return InitializationResult.apiChecksumMismatch
     }
 

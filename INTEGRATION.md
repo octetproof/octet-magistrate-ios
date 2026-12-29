@@ -9,7 +9,7 @@
 ## Prerequisites
 
 - iOS 16+, Swift 5.9+.
-- Octet SDK 3.1.2, the exact version this Magistrate release pins (see README.md).
+- Octet SDK 4.0.0, the exact version this Magistrate release pins (see README.md).
   Checks from a sandbox build (debug or simulator builds signed in with a sandbox
   token) also need a sandbox app registered on your license.
 - Your app registered on your Octet license. OctetSDK signs in with
@@ -205,7 +205,9 @@ or `.unknown(rawJson:)` for a forward-compatible passthrough.
 ## Error handling
 
 Failures throw `PolicyError`, including `.notProvisioned`, `.licenseIdUnavailable`,
-`.bundleRejected(_)` (bad signature / malformed / stale), `.noProofProduced(details:)`,
+`.bundleFetchFailed(_)`, `.bundleRefused(_, detail:)` (the service refused the bundle: 401 / 403 /
+404 / 503), `.bundleRejected(_)` (bad signature / malformed / stale / wrong policy),
+`.noProofProduced(details:)`,
 `.decideRejected(_, detail:)`, and `.decideFailed(_)`. Handle them explicitly and
 fail-closed.
 

@@ -5,8 +5,9 @@
 //   1. Read the policy fields off the license: the bundle fetch URL + the Ed25519 trust roots.
 //   2. Fetch the signed bundle from that URL.
 //   3. `verifyBundle(...)` against the trust roots — FAIL-CLOSED (anything but
-//      VALID throws).
-//   4. `proofPlan(...)` reads the bundle's signed proof plan (level + disc shapes).
+//      VALID throws). A bundle asked for by policy name goes through
+//      `verifyBundleForPolicy` instead, so another policy's signed bundle is refused.
+//   4. `proofPlan(...)` reads the bundle's signed proof plan (level + disc and cell-set shapes).
 //   5. For each region, mint a decision-bound proof via `loc.isWithin(region:
 //      decisionRef:)`.
 // The host then submits the results (and the same `decisionRef`) to the policy
@@ -103,15 +104,22 @@ public final class Magistrate {
         //    trusted, so map a reader error fail-closed (malformed / unsupported plan).
         let plan = try Self.readPlan(bundleJson: active.json)
 
-        // 5. A decision-bound verdict per disc shape. The plan's country/subdivision
+        // 5. A decision-bound verdict per disc or cell-set shape. The plan's country/subdivision
         //    `level` is the phone's own area claim (decided from the area proof), not a
         //    region to query here, so `evaluate` surfaces the geometric shapes only.
         var results: [PolicyRegionResult] = []
         results.reserveCapacity(plan.shapes.count)
         for shape in plan.shapes {
-            guard case let .disc(lat, lon, radiusM) = shape.region else { continue }
-            let canonical = "disc:\(lat),\(lon),\(radiusM)"
-            let region = OctetRegion.disc(center: LatLon(lat, lon), radiusMeters: radiusM)
+            let canonical: String
+            let region: OctetRegion
+            switch shape.region {
+            case let .disc(lat, lon, radiusM):
+                canonical = "disc:\(lat),\(lon),\(radiusM)"
+                region = OctetRegion.disc(center: LatLon(lat, lon), radiusMeters: radiusM)
+            case let .cellSet(cellIds):
+                canonical = Self.cellSetCanonical(qId: shape.qId)
+                region = OctetRegion.cellSet(cells: cellIds.map(S2Cell.init))
+            }
             let verdict = await sdk.loc.isWithin(region: region, decisionRef: decisionRef)
             results.append(PolicyRegionResult(canonical: canonical, region: region, verdict: verdict))
         }
@@ -304,7 +312,9 @@ public final class Magistrate {
                     throw PolicyError.notProvisioned
                 }
                 let json = try await self.fetch(url)
-                let status = verifyBundle(bundleJson: json, trustRoots: trustRoots, activeVersion: nil)
+                // The signed content must be `name`'s bundle, not another validly signed one.
+                let status = verifyBundleForPolicy(bundleJson: json, trustRoots: trustRoots,
+                                                   activeVersion: nil, policy: name)
                 guard case .valid = status else {
                     throw PolicyError.bundleRejected(Self.rejection(from: status))
                 }
@@ -349,22 +359,41 @@ public final class Magistrate {
                                       proofBytes: verdict.proof?.proofBytes))
         }
 
-        // One disc-verdict proof per shape, bound to the disc.
+        // One verdict proof per shape, bound to it: a disc (q_type 4) or a cell set (q_type 8).
         for shape in plan.shapes {
-            guard case let .disc(lat, lon, radiusM) = shape.region else { continue }
-            let verdict = await sdk.loc.proveDiscVerdict(center: LatLon(lat, lon),
+            let canonical: String
+            let verdict: OctetVerdict
+            switch shape.region {
+            case let .disc(lat, lon, radiusM):
+                canonical = "disc:\(lat),\(lon),\(radiusM)"
+                verdict = await sdk.loc.proveDiscVerdict(center: LatLon(lat, lon),
                                                          radiusMeters: radiusM,
                                                          sessionNonce: nonceBytes,
                                                          decisionRef: nil)
-            // Never submit an unbound disc: when semantic-binding v3 isn't armed the SDK
-            // returns `.notYetReleased` with no proof. An unbound disc would read as a
+            case let .cellSet(cellIds):
+                canonical = Self.cellSetCanonical(qId: shape.qId)
+                verdict = await sdk.loc.proveCellSetVerdict(cells: cellIds.map(S2Cell.init),
+                                                            sessionNonce: nonceBytes,
+                                                            decisionRef: nil)
+            }
+            // Never submit an unbound shape: when semantic-binding v3 isn't armed the SDK
+            // returns `.notYetReleased` with no proof. An unbound shape would read as a
             // second area proof and the engine would drop the whole check — so fail closed.
             if verdict.reason == .notYetReleased { throw PolicyError.bindingUnavailable }
-            proofs.append(PolicyProof(canonical: "disc:\(lat),\(lon),\(radiusM)",
+            proofs.append(PolicyProof(canonical: canonical,
                                       verdict: verdict,
                                       proofBytes: verdict.proof?.proofBytes))
         }
         return proofs
+    }
+
+    /// A cell-set shape's label: its `q_id` (base64url SHA-256 of the canonical set,
+    /// the same digest the engine binds the proof to), so two sets never share one.
+    static func cellSetCanonical(qId: Data) -> String {
+        "cell_set:" + qId.base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
     }
 
     /// Read the signed proof plan, mapping the reader's `SlimError` fail-closed: an
@@ -414,7 +443,9 @@ public final class Magistrate {
             return iso.isEmpty ? nil : ClaimedArea(level: .country, code: iso)
         case .subdivision(let iso):
             return iso.isEmpty ? nil : ClaimedArea(level: .subdivision, code: iso)
-        case .city, .ellipse, .h3PolygonSet, .boundingBox3D:
+        default:
+            // City, ellipse, H3/S2 cell sets, 3D box. `default`, not a list: SDK main has
+            // regions the released SDK doesn't (cellSet), and Magistrate builds against both.
             return nil
         }
     }
@@ -451,9 +482,17 @@ public final class Magistrate {
         // Empty trust roots ⇒ nothing can verify ⇒ the core returns a non-VALID
         // status ⇒ fail-closed below (never adopts an unverifiable bundle).
         let trustRoots = try license.policyTrustRoots.map { try Self.toTrustRoot($0) }
-        let cached = Self.usableCache(cache.current(), bundleUrl: urlString) {
-            verifyBundle(bundleJson: $0, trustRoots: trustRoots, activeVersion: nil) == .valid
+        // A URL that names its policy gets a bundle of that policy only. The licence's
+        // default bundle URL names none, so plain `verifyBundle` checks it.
+        let asked = Self.requestedPolicy(urlString)
+        let verify = { (json: String, anchor: UInt64?) -> BundleStatus in
+            if let asked {
+                return verifyBundleForPolicy(bundleJson: json, trustRoots: trustRoots,
+                                             activeVersion: anchor, policy: asked)
+            }
+            return verifyBundle(bundleJson: json, trustRoots: trustRoots, activeVersion: anchor)
         }
+        let cached = Self.usableCache(cache.current(), bundleUrl: urlString) { verify($0, nil) == .valid }
 
         // Fetch (a transport failure is recoverable if we hold a cached bundle).
         var freshJson: String? = nil
@@ -466,12 +505,16 @@ public final class Magistrate {
             fetchError = PolicyError.bundleFetchFailed(String(describing: error))
         }
 
+        // The service said this licence gets no bundle (403): its answer, so never
+        // serve a cached bundle in its place.
+        if case let .bundleRefused(refusal, _)? = fetchError as? PolicyError, !Self.cacheMayServe(refusal) {
+            throw fetchError!
+        }
+
         // Verify the fresh bundle, anchored to the cached version (downgrade guard).
         var freshStatus: BundleStatus? = nil
         if let json = freshJson {
-            freshStatus = verifyBundle(bundleJson: json,
-                                       trustRoots: trustRoots,
-                                       activeVersion: cached?.version)
+            freshStatus = verify(json, cached?.version)
         }
 
         switch Self.resolve(freshStatus: freshStatus, hasCached: cached != nil) {
@@ -537,6 +580,7 @@ public final class Magistrate {
         case .badSignature: return .badSignature
         case .malformed: return .malformed
         case .stale: return .stale
+        case .wrongPolicy: return .wrongPolicy
         case .valid: return .malformed  // unreachable: the caller guards `.valid`
         @unknown default: return .malformed
         }
@@ -729,6 +773,36 @@ public final class Magistrate {
         items.append(URLQueryItem(name: "policy", value: policy))
         comps.queryItems = items
         return comps.string ?? fetchUrl
+    }
+
+    /// The `BundleRefusal` for a bundle fetch's HTTP status; `nil` for any other status
+    /// (reported as `bundleFetchFailed`).
+    static func bundleRefusal(status: Int) -> BundleRefusal? {
+        switch status {
+        case 401: return .unauthorized
+        case 403: return .notAvailableToLicence
+        case 404: return .noActiveBundle
+        case 503: return .temporarilyUnavailable
+        default: return nil
+        }
+    }
+
+    /// Whether a cached bundle may still be served after `refusal`: yes after a 401
+    /// (the token is renewed), a 404 (no published version right now) or a 503 (a
+    /// passing outage); no after a 403, which says this licence gets no bundle.
+    static func cacheMayServe(_ refusal: BundleRefusal) -> Bool {
+        switch refusal {
+        case .unauthorized, .noActiveBundle, .temporarilyUnavailable: return true
+        case .notAvailableToLicence: return false
+        }
+    }
+
+    /// The policy a bundle-fetch URL asks for: its `policy` query parameter, decoded.
+    /// `nil` when there is none (the licence's default bundle) or it is empty.
+    static func requestedPolicy(_ fetchUrl: String) -> String? {
+        URLComponents(string: fetchUrl)?.queryItems?
+            .first { $0.name == "policy" }?.value
+            .flatMap { $0.isEmpty ? nil : $0 }
     }
 
     /// POST `body` as JSON and return a 2xx response body; map the policy
@@ -988,15 +1062,22 @@ public final class Magistrate {
         }
     }
 
+    /// The bundle fetch. It carries the licence's engine token (private, account-owned bundles need it)
+    /// when the SDK has one, so the engine can serve an account policy's bundle only to that
+    /// account's licences; without one it goes out as before.
     static func serviceFetch(_ sdk: OctetSdk) -> (URL) async throws -> String {
         { url in
             let response: OctetServiceResponse
+            let auth = sdk.engineToken.map { ["Authorization": "Bearer \($0.token)"] } ?? [:]
             do {
-                response = try await sdk.sendServiceRequest(OctetServiceRequest(method: .get, url: url))
+                response = try await sdk.sendServiceRequest(OctetServiceRequest(method: .get, url: url, headers: auth))
             } catch {
                 throw PolicyError.bundleFetchFailed(String(describing: error))
             }
             guard (200..<300).contains(response.status) else {
+                if let refusal = bundleRefusal(status: response.status) {
+                    throw PolicyError.bundleRefused(refusal, detail: errorDetail(response.body))
+                }
                 throw PolicyError.bundleFetchFailed("HTTP \(response.status)")
             }
             guard let json = String(data: response.body, encoding: .utf8) else {

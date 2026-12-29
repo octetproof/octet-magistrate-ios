@@ -335,6 +335,22 @@ public enum BundleRejection: String, Sendable, Equatable {
     /// this Magistrate build doesn't know — fail closed, "update Magistrate / republish
     /// the policy" (maps `SlimError.unsupported` from `proofPlan`).
     case unsupportedPlan
+    /// Validly signed, but the signed content is another policy's bundle than the one
+    /// asked for — a substituted bundle. Never served.
+    case wrongPolicy
+}
+
+/// Why the policy service refused to serve a bundle, from its HTTP status. Private
+/// (account-owned) bundles need the licence's engine token; catalogue bundles don't.
+public enum BundleRefusal: String, Sendable, Equatable {
+    /// 401: the engine token is missing, expired or not accepted. Sign in again or reactivate.
+    case unauthorized
+    /// 403: this policy isn't available to this licence.
+    case notAvailableToLicence
+    /// 404: the policy has no active bundle (not published, or retired).
+    case noActiveBundle
+    /// 503: the service can't check access right now. Retry later.
+    case temporarilyUnavailable
 }
 
 /// Failures surfaced by `Magistrate.evaluate`. The facade guarantees one of
@@ -353,12 +369,18 @@ public enum PolicyError: Error, Sendable, Equatable {
     /// a diagnostic, not for control flow.
     case bundleFetchFailed(String)
 
+    /// The policy service refused to serve the bundle (the refusal, from the HTTP
+    /// status; `detail` is the service's `error` code, a diagnostic). A 403 is the
+    /// service's answer, so no cached bundle is served in its place; after a 401, 404
+    /// or 503 a cached bundle still is.
+    case bundleRefused(BundleRefusal, detail: String)
+
     /// The magistrate core rejected the bundle. Fail-closed — anything but
     /// `VALID`.
     case bundleRejected(BundleRejection)
 
     /// The verified bundle requires a region shape this SDK can't evaluate yet
-    /// (v1 supports country / subdivision / disc / earth). Thrown rather than
+    /// (country / subdivision / disc / cell set / earth). Thrown rather than
     /// skipped: silently dropping a required region would let a decision pass
     /// without proving something the policy demands.
     case unsupportedRegion(canonical: String)

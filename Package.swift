@@ -12,13 +12,13 @@ let package = Package(
         .library(name: "Magistrate", targets: ["Magistrate"]),
     ],
     dependencies: [
-        .package(url: "https://github.com/octetproof/octet-sdk-ios", exact: "3.1.2"),
+        .package(url: "https://github.com/octetproof/octet-sdk-ios", exact: "4.0.0"),
     ],
     targets: [
         .binaryTarget(
             name: "opl_ffiFFI",
-            url: "https://github.com/octetproof/octet-magistrate-ios/releases/download/0.1.0/Magistrate.xcframework.zip",
-            checksum: "5b96e768c0c8f2f31933ea608eb316276b0476f46f3d535562ce63c925a1e0c3"
+            url: "https://github.com/octetproof/octet-magistrate-ios/releases/download/0.2.0/Magistrate.xcframework.zip",
+            checksum: "6c21a7ce4e5467c1e5e2df5c105255b810147953d555289fc670f7adcbd50c89"
         ),
         .target(
             name: "Magistrate",
